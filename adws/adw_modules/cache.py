@@ -12,8 +12,10 @@ volatile tokens (adw ids, timestamps) so equivalent prompts share an entry.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
+import stat
 import subprocess
 import time
 from collections.abc import Iterator
@@ -26,6 +28,7 @@ from .utils import agent_dir, env_flag
 
 CACHEABLE_COMMANDS = {"/classify_issue", "/generate_branch_name", "/review", "/redteam"}
 DEFAULT_TTL_S = 7 * 24 * 3600
+MAX_HASHED_BYTES = 16 << 20  # larger untracked files are fingerprinted by stat, not read
 
 _VOLATILE = [
     re.compile(r"\b[a-f0-9]{8}\b"),  # adw ids
@@ -55,10 +58,30 @@ def tree_hash(working_dir: str | None) -> str:
     for rel in filter(None, untracked):
         h.update(rel)
         try:
-            h.update(hashlib.sha256((Path(working_dir) / rel.decode()).read_bytes()).digest())
+            h.update(_untracked_digest(Path(working_dir) / rel.decode()))
         except (OSError, UnicodeDecodeError):
             h.update(b"<unreadable>")
     return h.hexdigest()
+
+
+def _untracked_digest(path: Path) -> bytes:
+    """One untracked file's digest, without following anything an agent planted.
+
+    The worktree is agent-written. A symlink is hashed as its target string:
+    followed, `/dev/zero` is a read that never ends. A file over
+    MAX_HASHED_BYTES (a sparse terabyte costs the agent nothing) is
+    fingerprinted by stat, which any rewrite changes (ctime included).
+    """
+    if path.is_symlink():
+        return hashlib.sha256(b"link\0" + os.fsencode(os.readlink(path))).digest()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return b"<special>"
+        if st.st_size > MAX_HASHED_BYTES:
+            return f"stat\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}".encode()
+        return hashlib.sha256(f.read(MAX_HASHED_BYTES + 1)).digest()
 
 
 def _args_digest(args: list[str]) -> str:

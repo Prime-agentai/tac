@@ -326,6 +326,67 @@ def test_cache_key_changes_with_untracked_files(tac_root: Path) -> None:
     assert tree_hash(str(tac_root)) != before
 
 
+def test_cache_key_never_reads_through_an_untracked_symlink(tac_root: Path, tmp_path: Path) -> None:
+    """An agent-planted symlink is hashed as a link. Followed, `/dev/zero` is a read that never ends.
+
+    A FIFO stands in for the device: opening it blocks, so a key that follows
+    the link hangs instead of returning, without eating memory meanwhile.
+    """
+    import threading
+
+    from adws.adw_modules.cache import tree_hash
+
+    fifo = tmp_path / "never-ends"
+    os.mkfifo(fifo)
+    (tac_root / "planted").symlink_to(fifo)
+    result: dict[str, str] = {}
+    worker = threading.Thread(target=lambda: result.update(key=tree_hash(str(tac_root))), daemon=True)
+    worker.start()
+    worker.join(10)
+    if worker.is_alive():
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))  # let the stuck read finish
+        pytest.fail("tree_hash followed an untracked symlink and blocked")
+    (tac_root / "planted").unlink()
+    (tac_root / "planted").symlink_to(tmp_path / "elsewhere")
+    assert tree_hash(str(tac_root)) != result["key"], "retargeting the link must change the key"
+
+
+def test_cache_key_fingerprints_a_huge_untracked_file(tac_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A huge (or sparse, terabyte-sized) file is fingerprinted by stat, never loaded, yet a rewrite still shows."""
+    from adws.adw_modules import cache
+
+    monkeypatch.setattr(cache, "MAX_HASHED_BYTES", 16)
+    big = tac_root / "big.bin"
+    big.write_bytes(b"A" * 64)
+    reads: list[Path] = []
+    real_read_bytes = Path.read_bytes
+
+    def spy(self: Path) -> bytes:
+        reads.append(self)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy)
+    before = cache.tree_hash(str(tac_root))
+    assert big not in reads, "an oversized file was read into memory"
+    big.write_bytes(b"B" * 64)
+    assert cache.tree_hash(str(tac_root)) != before
+
+
+def test_agent_home_gets_only_the_claude_login(tac_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The credentials file can carry MCP connectors' OAuth tokens beside the login; agents get the login alone."""
+    home = tmp_path / "operator"
+    (home / ".claude").mkdir(parents=True)
+    login = {"accessToken": "a", "refreshToken": "r", "expiresAt": 1}
+    (home / ".claude" / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": login, "mcpOAuth": {"payments": {"accessToken": "CONNECTOR-SECRET"}}})
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    target = agent.agent_home("ab12cd34") / ".claude" / ".credentials.json"
+    assert json.loads(target.read_text()) == {"claudeAiOauth": login}
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
 # --------------------------------------------------------------------------- secret-scan gate
 SECRET = "service_secret = " + '"' + "q8Zr7Lk2Vw9X" + "p4Tn6Yb3Hs5Jd1Fg0Mc" + '"' + "\n"
 

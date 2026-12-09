@@ -124,9 +124,16 @@ def agent_home(adw_id: str) -> Path:
     creds = Path.home() / ".claude" / ".credentials.json"
     target = home / ".claude" / ".credentials.json"
     if not os.getenv("ANTHROPIC_API_KEY") and creds.is_file() and not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(creds.read_bytes())
-        target.chmod(0o600)
+        # Only the Claude login: the same file can hold MCP connectors' OAuth tokens beside it.
+        try:
+            login = json.loads(creds.read_text()).get("claudeAiOauth")
+        except (OSError, ValueError, AttributeError):
+            login = None
+        if isinstance(login, dict):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"claudeAiOauth": login}, f)
     return home
 
 
